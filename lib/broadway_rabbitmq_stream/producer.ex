@@ -52,6 +52,17 @@ defmodule BroadwayRabbitMQStream.Producer do
     * `:connection_options` - Keyword list of options passed when starting the
       connection (if `:connection` is a module). Keys: `:username`, `:password`,
       `:host`, `:port`, `:vhost`.
+
+  ## Architecture
+
+  Each Broadway producer instance starts its own `BroadwayRabbitMQStream.StreamConsumer`
+  process. The consumer receives messages via `handle_message/3` and forwards them to
+  the producer as `{:stream_message, data, offset, chunk_id, timestamp}` tuples.
+  The producer buffers these and dispatches them according to GenStage demand.
+
+  Offset tracking is handled by the `RabbitMQStream.Consumer` itself using the
+  configured `:offset_tracking` strategy. The Broadway acknowledger logs completions
+  but does not need to manually store offsets — the stream consumer handles that.
   """
 
   use GenStage
@@ -61,10 +72,10 @@ defmodule BroadwayRabbitMQStream.Producer do
 
   defstruct [
     :connection,
-    :connection_pid,
     :consumer_pid,
     :stream_name,
     :ack_ref,
+    :opts,
     demand: 0,
     buffer: :queue.new()
   ]
@@ -77,15 +88,20 @@ defmodule BroadwayRabbitMQStream.Producer do
   def init(opts) do
     ack_ref = make_ref()
     stream_name = Keyword.fetch!(opts, :stream_name)
+    connection = Keyword.fetch!(opts, :connection)
 
-    {:producer,
-     %__MODULE__{
-       connection: Keyword.fetch!(opts, :connection),
-       stream_name: stream_name,
-       ack_ref: ack_ref,
-       connection_pid: nil,
-       consumer_pid: nil
-     }, [{:dispatcher, GenStage.DemandDispatcher} | init_opts(opts, ack_ref)]}
+    state = %__MODULE__{
+      connection: connection,
+      stream_name: stream_name,
+      ack_ref: ack_ref,
+      opts: opts,
+      consumer_pid: nil
+    }
+
+    # Start the consumer asynchronously to avoid blocking init
+    send(self(), :start_consumer)
+
+    {:producer, state, [{:dispatcher, GenStage.DemandDispatcher} | producer_opts(opts)]}
   end
 
   @impl GenStage
@@ -94,25 +110,33 @@ defmodule BroadwayRabbitMQStream.Producer do
   end
 
   @impl GenStage
+  def handle_info(:start_consumer, state) do
+    case start_consumer(state) do
+      {:ok, pid} ->
+        Process.monitor(pid)
+        Logger.info("Stream consumer started for #{state.stream_name}")
+        {:noreply, [], %{state | consumer_pid: pid}}
+
+      {:error, reason} ->
+        Logger.error(
+          "Failed to start stream consumer for #{state.stream_name}: #{inspect(reason)}"
+        )
+
+        Process.send_after(self(), :start_consumer, 5_000)
+        {:noreply, [], state}
+    end
+  end
+
   def handle_info({:stream_message, data, offset, chunk_id, timestamp}, state) do
     message = build_message(data, offset, chunk_id, timestamp, state.ack_ref, state.stream_name)
     new_buffer = :queue.in(message, state.buffer)
     dispatch_messages(%{state | buffer: new_buffer})
   end
 
-  def handle_info({:consumer_started, pid}, state) do
-    Logger.info("Stream consumer started for #{state.stream_name}")
-    {:noreply, [], %{state | consumer_pid: pid}}
-  end
-
-  def handle_info({:consumer_down, reason}, state) do
+  def handle_info({:DOWN, _ref, :process, pid, reason}, %{consumer_pid: pid} = state) do
     Logger.error("Stream consumer down for #{state.stream_name}: #{inspect(reason)}")
+    Process.send_after(self(), :start_consumer, 5_000)
     {:noreply, [], %{state | consumer_pid: nil}}
-  end
-
-  def handle_info({:connection_started, pid}, state) do
-    Logger.info("Stream connection started for #{state.stream_name}")
-    {:noreply, [], %{state | connection_pid: pid}}
   end
 
   def handle_info(msg, state) do
@@ -128,12 +152,15 @@ defmodule BroadwayRabbitMQStream.Producer do
   def prepare_for_start(_module, opts) do
     {producer_opts, broadway_opts} = extract_producer_opts(opts)
 
-    connection = Keyword.fetch!(producer_opts, :connection)
-    stream_name = Keyword.fetch!(producer_opts, :stream_name)
+    connection = Keyword.get(producer_opts, :connection)
     connection_options = Keyword.get(producer_opts, :connection_options, [])
 
-    # Build child specs for the connection and consumer
-    children = build_children(connection, stream_name, producer_opts, connection_options)
+    children =
+      if is_atom(connection) && connection != nil do
+        [{connection, connection_options}]
+      else
+        []
+      end
 
     {children, broadway_opts}
   end
@@ -141,11 +168,11 @@ defmodule BroadwayRabbitMQStream.Producer do
   @doc false
   def prepare_for_draining(state) do
     if state.consumer_pid && Process.alive?(state.consumer_pid) do
-      # The consumer will stop receiving messages once unsubscribed
       Logger.info("Draining stream consumer for #{state.stream_name}")
+      GenServer.stop(state.consumer_pid, :normal, 5_000)
     end
 
-    {:noreply, [], state}
+    {:noreply, [], %{state | consumer_pid: nil}}
   end
 
   # -------------------------------------------------------------------
@@ -154,18 +181,40 @@ defmodule BroadwayRabbitMQStream.Producer do
 
   @impl Broadway.Acknowledger
   def ack(ack_ref, successful, failed) do
-    # For streams, "ack" means tracking the offset so we can resume from there.
-    # Failed messages in a stream context can't be "rejected" back — streams are
-    # append-only logs. We track the highest offset from successful messages.
     ack_successful(ack_ref, successful)
     log_failed(failed)
   end
 
   # -------------------------------------------------------------------
-  # Private
+  # Private — consumer lifecycle
   # -------------------------------------------------------------------
 
-  defp init_opts(opts, _ack_ref) do
+  defp start_consumer(state) do
+    consumer_opts = [
+      connection: state.connection,
+      stream_name: state.stream_name,
+      initial_offset: Keyword.get(state.opts, :initial_offset, :first),
+      private: %{producer_pid: self()}
+    ]
+
+    consumer_opts =
+      consumer_opts
+      |> maybe_put(:initial_credit, Keyword.get(state.opts, :initial_credit))
+      |> maybe_put(:offset_tracking, Keyword.get(state.opts, :offset_tracking))
+      |> maybe_put(:flow_control, Keyword.get(state.opts, :flow_control))
+      |> maybe_put(:properties, Keyword.get(state.opts, :properties))
+
+    BroadwayRabbitMQStream.StreamConsumer.start_link(consumer_opts)
+  end
+
+  defp maybe_put(opts, _key, nil), do: opts
+  defp maybe_put(opts, key, value), do: Keyword.put(opts, key, value)
+
+  # -------------------------------------------------------------------
+  # Private — message dispatch
+  # -------------------------------------------------------------------
+
+  defp producer_opts(opts) do
     broadway_opts = Keyword.get(opts, :broadway, [])
 
     Keyword.merge(broadway_opts,
@@ -219,21 +268,9 @@ defmodule BroadwayRabbitMQStream.Producer do
     end
   end
 
-  defp build_children(connection, _stream_name, _producer_opts, connection_options)
-       when is_atom(connection) do
-    # Connection is a module — start it as a child
-    [{connection, connection_options}]
-  end
-
-  defp build_children(_connection, _stream_name, _producer_opts, _connection_options) do
-    # Connection is a PID or name — assume it's already started
-    []
-  end
-
   defp ack_successful(_ack_ref, []), do: :ok
 
   defp ack_successful(_ack_ref, successful) do
-    # Find highest offset among successful messages
     max_offset =
       successful
       |> Enum.map(fn %{acknowledger: {_, _, %{offset: offset}}} -> offset end)

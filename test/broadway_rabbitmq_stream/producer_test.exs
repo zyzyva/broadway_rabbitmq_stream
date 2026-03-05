@@ -26,6 +26,8 @@ defmodule BroadwayRabbitMQStream.ProducerTest do
       assert state.stream_name == "test_stream"
       assert state.demand == 0
       assert :queue.is_empty(state.buffer)
+      # Should have sent :start_consumer to self
+      assert_received :start_consumer
     end
   end
 
@@ -47,7 +49,6 @@ defmodule BroadwayRabbitMQStream.ProducerTest do
       {:noreply, messages, state} = Producer.handle_demand(2, state)
       assert length(messages) == 2
       assert state.demand == 0
-      # 1 message remaining in buffer
       assert :queue.len(state.buffer) == 1
     end
 
@@ -101,37 +102,25 @@ defmodule BroadwayRabbitMQStream.ProducerTest do
     end
   end
 
-  describe "handle_info/2 with lifecycle messages" do
-    test "handles :consumer_started" do
-      state = build_state()
-      pid = self()
-
-      capture_log(fn ->
-        {:noreply, [], state} = Producer.handle_info({:consumer_started, pid}, state)
-        assert state.consumer_pid == pid
-      end)
-    end
-
-    test "handles :consumer_down" do
+  describe "handle_info/2 with :DOWN (consumer crash)" do
+    test "clears consumer_pid and schedules restart" do
       state = %{build_state() | consumer_pid: self()}
+      ref = make_ref()
 
       capture_log(fn ->
-        {:noreply, [], state} = Producer.handle_info({:consumer_down, :normal}, state)
-        assert state.consumer_pid == nil
+        {:noreply, [], new_state} =
+          Producer.handle_info({:DOWN, ref, :process, self(), :normal}, state)
+
+        assert new_state.consumer_pid == nil
       end)
+
+      # Should schedule a restart after 5s
+      assert_receive :start_consumer, 6_000
     end
+  end
 
-    test "handles :connection_started" do
-      state = build_state()
-      pid = self()
-
-      capture_log(fn ->
-        {:noreply, [], state} = Producer.handle_info({:connection_started, pid}, state)
-        assert state.connection_pid == pid
-      end)
-    end
-
-    test "handles unexpected messages gracefully" do
+  describe "handle_info/2 with unexpected messages" do
+    test "handles gracefully" do
       state = build_state()
 
       capture_log(fn ->
@@ -183,25 +172,20 @@ defmodule BroadwayRabbitMQStream.ProducerTest do
     test "interleaved demand and messages maintain order" do
       state = %{build_state() | demand: 0}
 
-      # Buffer 2 messages
       {:noreply, [], state} =
         Producer.handle_info({:stream_message, "a", 0, 0, 100}, state)
 
       {:noreply, [], state} =
         Producer.handle_info({:stream_message, "b", 1, 1, 200}, state)
 
-      # Demand 1 — should get first message
       {:noreply, [msg1], state} = Producer.handle_demand(1, state)
       assert msg1.data == "a"
 
-      # Add another message — demand is 0, so it buffers
       {:noreply, [], state} =
         Producer.handle_info({:stream_message, "c", 2, 2, 300}, state)
 
-      # Buffer now has "b" and "c"
       assert :queue.len(state.buffer) == 2
 
-      # Demand 2 — should get "b" then "c" in order
       {:noreply, [msg2, msg3], _state} = Producer.handle_demand(2, state)
       assert msg2.data == "b"
       assert msg3.data == "c"
@@ -210,7 +194,6 @@ defmodule BroadwayRabbitMQStream.ProducerTest do
     test "FIFO order preserved across demand cycles" do
       state = build_state()
 
-      # Buffer 3 messages
       {:noreply, [], state} =
         Producer.handle_info({:stream_message, "first", 0, 0, 100}, state)
 
@@ -220,14 +203,47 @@ defmodule BroadwayRabbitMQStream.ProducerTest do
       {:noreply, [], state} =
         Producer.handle_info({:stream_message, "third", 2, 2, 300}, state)
 
-      # Demand 2 — get first two
       {:noreply, [msg1, msg2], state} = Producer.handle_demand(2, state)
       assert msg1.data == "first"
       assert msg2.data == "second"
 
-      # Demand 1 — get third
       {:noreply, [msg3], _state} = Producer.handle_demand(1, state)
       assert msg3.data == "third"
+    end
+  end
+
+  describe "prepare_for_start/2" do
+    test "returns connection child spec when connection is a module" do
+      opts = [
+        producer: [
+          module:
+            {Producer,
+             [
+               connection: FakeConnection,
+               stream_name: "test",
+               connection_options: [host: "localhost"]
+             ]}
+        ]
+      ]
+
+      {children, _broadway_opts} = Producer.prepare_for_start(nil, opts)
+      assert [{FakeConnection, [host: "localhost"]}] = children
+    end
+
+    test "returns empty children when connection is not a module" do
+      opts = [
+        producer: [
+          module:
+            {Producer,
+             [
+               connection: self(),
+               stream_name: "test"
+             ]}
+        ]
+      ]
+
+      {children, _broadway_opts} = Producer.prepare_for_start(nil, opts)
+      assert children == []
     end
   end
 
@@ -242,6 +258,7 @@ defmodule BroadwayRabbitMQStream.ProducerTest do
       connection: FakeConnection,
       stream_name: "test_stream",
       ack_ref: ack_ref,
+      opts: [stream_name: "test_stream", connection: FakeConnection],
       demand: 0,
       buffer: :queue.new()
     }
