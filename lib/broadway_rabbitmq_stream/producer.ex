@@ -53,6 +53,10 @@ defmodule BroadwayRabbitMQStream.Producer do
       connection (if `:connection` is a module). Keys: `:username`, `:password`,
       `:host`, `:port`, `:vhost`.
 
+    * `:start_connection` - Whether to start the connection process as a child
+      of the Broadway supervisor. Set to `false` if the connection is already
+      started in your application's supervision tree. Defaults to `true`.
+
   ## Architecture
 
   Each Broadway producer instance starts its own `BroadwayRabbitMQStream.StreamConsumer`
@@ -155,8 +159,10 @@ defmodule BroadwayRabbitMQStream.Producer do
     connection = Keyword.get(producer_opts, :connection)
     connection_options = Keyword.get(producer_opts, :connection_options, [])
 
+    start_connection = Keyword.get(producer_opts, :start_connection, true)
+
     children =
-      if is_atom(connection) && connection != nil do
+      if start_connection && is_atom(connection) && connection != nil do
         [{connection, connection_options}]
       else
         []
