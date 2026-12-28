@@ -19,15 +19,73 @@ defmodule BroadwayRabbitMQStream.ProducerTest do
     end
 
     test "initializes with valid options" do
-      {:producer, state, _opts} =
+      {:producer, state, opts} =
         Producer.init(connection: FakeConnection, stream_name: "test_stream")
 
       assert state.connection == FakeConnection
       assert state.stream_name == "test_stream"
       assert state.demand == 0
       assert :queue.is_empty(state.buffer)
+      # Should not override Broadway's expected dispatcher
+      refute Keyword.has_key?(opts, :dispatcher)
+      assert opts == [buffer_size: :infinity]
       # Should have sent :start_consumer to self
       assert_received :start_consumer
+    end
+
+    test "does not leak :broadway or :hibernate_after options into GenStage producer options" do
+      {:producer, _state, opts} =
+        Producer.init(
+          connection: FakeConnection,
+          stream_name: "test_stream",
+          hibernate_after: 5_000,
+          broadway: [
+            name: TestBroadway,
+            index: 0,
+            producer: [module: {Producer, []}, concurrency: 1],
+            processors: [default: [concurrency: 2]]
+          ]
+        )
+
+      refute Keyword.has_key?(opts, :dispatcher)
+      refute Keyword.has_key?(opts, :hibernate_after)
+      refute Keyword.has_key?(opts, :name)
+      refute Keyword.has_key?(opts, :index)
+      refute Keyword.has_key?(opts, :producer)
+      refute Keyword.has_key?(opts, :processors)
+      assert opts == [buffer_size: :infinity]
+    end
+
+    test "preserves explicit valid GenStage producer options" do
+      {:producer, _state, opts} =
+        Producer.init(
+          connection: FakeConnection,
+          stream_name: "test_stream",
+          buffer_size: 500,
+          buffer_keep: :first,
+          demand: :accumulate,
+          dispatcher: GenStage.BroadcastDispatcher
+        )
+
+      assert opts[:buffer_size] == 500
+      assert opts[:buffer_keep] == :first
+      assert opts[:demand] == :accumulate
+      assert opts[:dispatcher] == GenStage.BroadcastDispatcher
+    end
+
+    test "ignores nil GenStage producer option values and deduplicates repeated keys" do
+      {:producer, _state, opts} =
+        Producer.init(
+          connection: FakeConnection,
+          stream_name: "test_stream",
+          dispatcher: nil,
+          dispatcher: GenStage.BroadcastDispatcher,
+          buffer_size: 250,
+          buffer_size: 500
+        )
+
+      refute Keyword.has_key?(opts, :dispatcher)
+      assert opts == [buffer_size: 250]
     end
   end
 
@@ -228,6 +286,23 @@ defmodule BroadwayRabbitMQStream.ProducerTest do
 
       {children, _broadway_opts} = Producer.prepare_for_start(nil, opts)
       assert [{FakeConnection, [host: "localhost"]}] = children
+    end
+
+    test "returns empty children when start_connection is false" do
+      opts = [
+        producer: [
+          module:
+            {Producer,
+             [
+               connection: FakeConnection,
+               stream_name: "test",
+               start_connection: false
+             ]}
+        ]
+      ]
+
+      {children, _broadway_opts} = Producer.prepare_for_start(nil, opts)
+      assert children == []
     end
 
     test "returns empty children when connection is not a module" do

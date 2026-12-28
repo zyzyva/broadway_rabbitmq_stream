@@ -57,6 +57,18 @@ defmodule BroadwayRabbitMQStream.Producer do
       of the Broadway supervisor. Set to `false` if the connection is already
       started in your application's supervision tree. Defaults to `true`.
 
+    * `:buffer_size` - `GenStage` producer buffer size. Defaults to `:infinity`.
+
+    * `:buffer_keep` - `GenStage` producer buffer retention policy (`:first` or `:last`).
+      Uses the `GenStage` default when omitted.
+
+    * `:demand` - `GenStage` producer demand mode (`:forward` or `:accumulate`).
+      Uses the `GenStage` default when omitted.
+
+    * `:dispatcher` - Custom `GenStage` dispatcher for standalone `GenStage` usage only.
+      Do not set this option when running under Broadway, as Broadway configures the
+      producer's dispatcher itself (for example, when using `:partition_by`).
+
   ## Architecture
 
   Each Broadway producer instance starts its own `BroadwayRabbitMQStream.StreamConsumer`
@@ -73,6 +85,7 @@ defmodule BroadwayRabbitMQStream.Producer do
   require Logger
 
   @behaviour Broadway.Acknowledger
+  @behaviour Broadway.Producer
 
   defstruct [
     :connection,
@@ -105,7 +118,7 @@ defmodule BroadwayRabbitMQStream.Producer do
     # Start the consumer asynchronously to avoid blocking init
     send(self(), :start_consumer)
 
-    {:producer, state, [{:dispatcher, GenStage.DemandDispatcher} | producer_opts(opts)]}
+    {:producer, state, producer_opts(opts)}
   end
 
   @impl GenStage
@@ -153,6 +166,7 @@ defmodule BroadwayRabbitMQStream.Producer do
   # -------------------------------------------------------------------
 
   @doc false
+  @impl Broadway.Producer
   def prepare_for_start(_module, opts) do
     {producer_opts, broadway_opts} = extract_producer_opts(opts)
 
@@ -172,6 +186,7 @@ defmodule BroadwayRabbitMQStream.Producer do
   end
 
   @doc false
+  @impl Broadway.Producer
   def prepare_for_draining(state) do
     if state.consumer_pid && Process.alive?(state.consumer_pid) do
       Logger.info("Draining stream consumer for #{state.stream_name}")
@@ -220,13 +235,17 @@ defmodule BroadwayRabbitMQStream.Producer do
   # Private — message dispatch
   # -------------------------------------------------------------------
 
-  defp producer_opts(opts) do
-    broadway_opts = Keyword.get(opts, :broadway, [])
+  @gen_stage_producer_opts [:buffer_size, :buffer_keep, :demand, :dispatcher]
 
-    Keyword.merge(broadway_opts,
-      buffer_size: :infinity,
-      hibernate_after: Keyword.get(opts, :hibernate_after, 15_000)
-    )
+  defp producer_opts(opts) do
+    @gen_stage_producer_opts
+    |> Enum.reduce([], fn key, acc ->
+      case Keyword.get(opts, key) do
+        nil -> acc
+        value -> [{key, value} | acc]
+      end
+    end)
+    |> Keyword.put_new(:buffer_size, :infinity)
   end
 
   defp dispatch_messages(%{demand: 0} = state), do: {:noreply, [], state}
