@@ -57,6 +57,18 @@ defmodule BroadwayRabbitMQStream.Producer do
       of the Broadway supervisor. Set to `false` if the connection is already
       started in your application's supervision tree. Defaults to `true`.
 
+    * `:buffer_size` - `GenStage` producer buffer size. Defaults to `:infinity`.
+
+    * `:buffer_keep` - `GenStage` producer buffer retention policy (`:first` or `:last`).
+      Uses the `GenStage` default when omitted.
+
+    * `:demand` - `GenStage` producer demand mode (`:forward` or `:accumulate`).
+      Uses the `GenStage` default when omitted.
+
+    * `:dispatcher` - Custom `GenStage` dispatcher for standalone `GenStage` usage only.
+      Do not set this option when running under Broadway, as Broadway configures the
+      producer's dispatcher itself (for example, when using `:partition_by`).
+
   ## Architecture
 
   Each Broadway producer instance starts its own `BroadwayRabbitMQStream.StreamConsumer`

@@ -174,7 +174,6 @@ defmodule BroadwayRabbitMQStream.BroadwayIntegrationTest do
         assert msg2.metadata.stream_name == "default_stream"
 
         :ok = stop_supervised!(TestPipeline)
-        assert_receive {:unsubscribed, 1}, 2_000
         assert_receive {:DOWN, ^consumer_ref, :process, ^consumer_pid, _reason}, 2_000
       end)
     end
@@ -268,7 +267,6 @@ defmodule BroadwayRabbitMQStream.BroadwayIntegrationTest do
         assert msg.metadata.stream_name == "default_wired_stream"
 
         :ok = stop_supervised!(TestPipeline)
-        assert_receive {:unsubscribed, 1}, 2_000
         assert_receive {:DOWN, ^consumer_ref, :process, ^consumer_pid, _reason}, 2_000
         assert_receive {:DOWN, ^conn_ref, :process, ^conn_pid, _reason}, 2_000
       end)
@@ -314,6 +312,32 @@ defmodule BroadwayRabbitMQStream.BroadwayIntegrationTest do
 
         :ok = stop_supervised!(TestPipeline)
         assert_receive {:DOWN, ^consumer_ref, :process, ^consumer_pid, _reason}, 2_000
+      end)
+    end
+
+    test "prepare_for_draining/1 stops a live stream consumer and unsubscribes" do
+      conn = start_supervised!({FakeStreamConnection, self()})
+
+      capture_log(fn ->
+        {:producer, state, _opts} =
+          Producer.init(connection: conn, stream_name: "drain_stream")
+
+        assert_received :start_consumer
+
+        {:noreply, [], %Producer{consumer_pid: consumer_pid} = state} =
+          Producer.handle_info(:start_consumer, state)
+
+        assert is_pid(consumer_pid)
+        consumer_ref = Process.monitor(consumer_pid)
+
+        assert_receive {:subscribed, ^consumer_pid, "drain_stream"}, 2_000
+
+        {:noreply, [], drained_state} = Producer.prepare_for_draining(state)
+        assert drained_state.consumer_pid == nil
+
+        assert_receive {:unsubscribed, 1}, 2_000
+        assert_receive {:DOWN, ^consumer_ref, :process, ^consumer_pid, :normal}, 2_000
+        refute Process.alive?(consumer_pid)
       end)
     end
   end
