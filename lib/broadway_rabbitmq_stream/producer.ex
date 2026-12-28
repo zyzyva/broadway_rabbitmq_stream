@@ -73,6 +73,7 @@ defmodule BroadwayRabbitMQStream.Producer do
   require Logger
 
   @behaviour Broadway.Acknowledger
+  @behaviour Broadway.Producer
 
   defstruct [
     :connection,
@@ -105,7 +106,7 @@ defmodule BroadwayRabbitMQStream.Producer do
     # Start the consumer asynchronously to avoid blocking init
     send(self(), :start_consumer)
 
-    {:producer, state, [{:dispatcher, GenStage.DemandDispatcher} | producer_opts(opts)]}
+    {:producer, state, producer_opts(opts)}
   end
 
   @impl GenStage
@@ -153,6 +154,7 @@ defmodule BroadwayRabbitMQStream.Producer do
   # -------------------------------------------------------------------
 
   @doc false
+  @impl Broadway.Producer
   def prepare_for_start(_module, opts) do
     {producer_opts, broadway_opts} = extract_producer_opts(opts)
 
@@ -172,6 +174,7 @@ defmodule BroadwayRabbitMQStream.Producer do
   end
 
   @doc false
+  @impl Broadway.Producer
   def prepare_for_draining(state) do
     if state.consumer_pid && Process.alive?(state.consumer_pid) do
       Logger.info("Draining stream consumer for #{state.stream_name}")
@@ -220,13 +223,17 @@ defmodule BroadwayRabbitMQStream.Producer do
   # Private — message dispatch
   # -------------------------------------------------------------------
 
-  defp producer_opts(opts) do
-    broadway_opts = Keyword.get(opts, :broadway, [])
+  @gen_stage_producer_opts [:buffer_size, :buffer_keep, :demand, :dispatcher]
 
-    Keyword.merge(broadway_opts,
-      buffer_size: :infinity,
-      hibernate_after: Keyword.get(opts, :hibernate_after, 15_000)
-    )
+  defp producer_opts(opts) do
+    @gen_stage_producer_opts
+    |> Enum.reduce([], fn key, acc ->
+      case Keyword.get(opts, key) do
+        nil -> acc
+        value -> [{key, value} | acc]
+      end
+    end)
+    |> Keyword.put_new(:buffer_size, :infinity)
   end
 
   defp dispatch_messages(%{demand: 0} = state), do: {:noreply, [], state}
